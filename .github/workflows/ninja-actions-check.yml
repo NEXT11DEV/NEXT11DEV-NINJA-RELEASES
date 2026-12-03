@@ -1,0 +1,14 @@
+name: Ninja Actions connectivity check
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/ninja-actions-check.yml]
+permissions: {}
+jobs:
+  connectivity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Confirm GitHub Actions starts
+        run: printf '%s\n' 'GitHub Actions is enabled and can start jobs.'
