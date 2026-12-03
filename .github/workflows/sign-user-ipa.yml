@@ -1,0 +1,95 @@
+name: Sign Ninja IPA with user certificate
+on:
+  workflow_dispatch:
+    inputs:
+      job_id: {description: Temporary job ID, required: true, type: string}
+permissions:
+  contents: read
+concurrency:
+  group: ninja-sign-${{ inputs.job_id }}
+  cancel-in-progress: false
+jobs:
+  sign:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download public original IPA
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          SOURCE_IPA_URL: ${{ vars.SIGNING_SOURCE_IPA_URL || 'https://github.com/NEXT11DEV/NEXT11DEV-NINJA-RELEASES/releases/download/ninja-original-v3.4.2-1/Ninja8BP-V56.34.O.ipa' }}
+        run: |
+          set -euo pipefail
+          [[ "$JOB_ID" =~ ^[A-Za-z0-9_-]{20,80}$ ]]
+          [[ "$SOURCE_IPA_URL" == https://github.com/*/releases/download/* || "$SOURCE_IPA_URL" == https://objects.githubusercontent.com/* ]]
+          mkdir -p "$RUNNER_TEMP/ninja-sign"
+          curl --fail --silent --show-error --location "$SOURCE_IPA_URL" -o "$RUNNER_TEMP/ninja-sign/ipa"
+      - name: Decrypt encrypted user credentials
+        env:
+          KEY: ${{ secrets.SIGNING_ENCRYPTION_KEY }}
+          API: ${{ secrets.SIGNING_API_URL }}
+          SECRET: ${{ secrets.SIGNING_API_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+          OUT: ${{ runner.temp }}/ninja-sign
+        run: |
+          set -euo pipefail
+          [[ "$API" == https://* && -n "$SECRET" ]]
+          for part in p12 profile metadata; do
+            curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $SECRET" \
+              "${API%/}/shop/signing/input/$JOB_ID/$part" -o "$OUT/$part.json"
+          done
+          node --input-type=module <<'NODE'
+          import {createDecipheriv} from 'node:crypto'; import {readFileSync,writeFileSync} from 'node:fs';
+          const key=Buffer.from(process.env.KEY,'base64'); if(key.length!==32) throw Error('Invalid AES key');
+          for(const n of ['p12','profile','metadata']) {
+            const {value:v}=JSON.parse(readFileSync(process.env.OUT+'/'+n+'.json','utf8'));
+            const b=Buffer.from(v,'base64'); const d=createDecipheriv('aes-256-gcm',key,b.subarray(0,12)); d.setAuthTag(b.subarray(-16));
+            writeFileSync(process.env.OUT+'/'+n,Buffer.concat([d.update(b.subarray(12,-16)),d.final()]),{mode:0o600});
+          }
+          NODE
+      - name: Sign with user's certificate
+        env:
+          INPUT_DIR: ${{ runner.temp }}/ninja-sign
+        run: |
+          set -euo pipefail
+          EXPECTED_BUNDLE_ID="$(jq -er '.bundle_id' "$INPUT_DIR/metadata")"
+          P12_PASSWORD="$(jq -er '.p12_password' "$INPUT_DIR/metadata")"
+          export P12_PASSWORD EXPECTED_BUNDLE_ID
+          IPA_PATH="$INPUT_DIR/ipa" P12_PATH="$INPUT_DIR/p12" PROFILE_PATH="$INPUT_DIR/profile" OUTPUT_PATH="$RUNNER_TEMP/Ninja-signed.ipa" bash scripts/sign-ipa-macos.sh
+          unset P12_PASSWORD
+      - name: Upload signed IPA to private Worker storage
+        env:
+          API: ${{ secrets.SIGNING_API_URL }}
+          SECRET: ${{ secrets.SIGNING_API_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          set -euo pipefail
+          [[ "$API" == https://* && -n "$SECRET" ]]
+          ipa="$RUNNER_TEMP/Ninja-signed.ipa"
+          size=$(wc -c < "$ipa" | tr -d ' ')
+          (( size > 0 && size <= 108000000 ))
+          split -b 1500000 "$ipa" "$RUNNER_TEMP/ninja-sign/chunk-"
+          pos=0
+          for chunk in "$RUNNER_TEMP/ninja-sign"/chunk-*; do
+            curl --fail --silent --show-error --max-time 60 -X PUT \
+              -H "Authorization: Bearer $SECRET" --upload-file "$chunk" "${API%/}/shop/signing/result/$JOB_ID/$pos"
+            pos=$((pos+1))
+          done
+          curl --fail --silent --show-error --max-time 30 -X PUT \
+            -H "Authorization: Bearer $SECRET" -H "Content-Type: application/json" \
+            --data "$(jq -n --argjson size "$size" '{size:$size}')" "${API%/}/shop/signing/result/$JOB_ID"
+      - name: Report signing failure
+        if: failure()
+        env:
+          API: ${{ secrets.SIGNING_API_URL }}
+          SECRET: ${{ secrets.SIGNING_API_SECRET }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          if [[ -n "${API:-}" && -n "${SECRET:-}" ]]; then
+            curl --silent --show-error --max-time 20 -X POST -H "Authorization: Bearer $SECRET" "$API/shop/signing/failure/$JOB_ID" || true
+          fi
+      - name: Remove temporary files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ninja-sign" "$RUNNER_TEMP/Ninja-signed.ipa"
